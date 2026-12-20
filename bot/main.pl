@@ -5,7 +5,7 @@
 :- use_module(parser).
 :- use_module(knowledge).
 :- use_module(strategy).
-
+:- catch(set_stream(user_output, encoding(utf8)), _, true).
 :- initialization(main, main).
 
 % Запуск: swipl main.pl PrologBot 127.0.0.1 5050
