@@ -2,11 +2,16 @@
   (:require [org.httpkit.server :as http]
             [clojure.string :as str])
   (:import [java.net Socket]
-           [java.io BufferedReader File InputStreamReader PrintWriter]))
+           [java.io BufferedReader File InputStreamReader PrintWriter]
+           [java.util.concurrent TimeUnit]))
 
 (def tcp-host "127.0.0.1")
 (def tcp-port 5050)
 (def ws-port 8080)
+
+;; Общее состояние запущенного бота на весь шлюз
+(def active-bot (ref {:proc nil :owner nil}))
+(def bot-allowed? (ref false))
 
 (defn find-bot-dir []
   (first (filter #(and (.exists ^File %)
@@ -18,19 +23,37 @@
   (concat
     (when-let [env-path (System/getenv "SWIPL_PATH")]
       [env-path])
-    ["swipl"
-     "C:\\Program Files\\swipl\\bin\\swipl.exe"
-     "C:\\Program Files (x86)\\swipl\\bin\\swipl.exe"]))
+    (filter #(.exists (File. ^String %))
+            ["C:\\Program Files\\swipl\\bin\\swipl.exe"
+             "C:\\Program Files (x86)\\swipl\\bin\\swipl.exe"])
+    ["swipl"]))
 
-(defn stop-bot! [bot-proc-ref]
-  (when-let [^Process proc (dosync
-                             (let [p @bot-proc-ref]
-                               (ref-set bot-proc-ref nil)
-                               p))]
-    (when (.isAlive proc)
-      (.destroyForcibly proc)
-      (try (.waitFor proc) (catch Exception _ nil))
-      true)))
+(defn kill-proc! [^Process proc]
+  (when (and proc (.isAlive proc))
+    (.destroyForcibly proc)
+    (try (.waitFor proc 2 TimeUnit/SECONDS)
+         (catch Exception _ nil))
+    true))
+
+(defn stop-bot!
+  ([]
+   (let [proc (dosync
+                (let [p (:proc @active-bot)]
+                  (ref-set active-bot {:proc nil :owner nil})
+                  p))]
+     (when (kill-proc! proc)
+       (println "[GATEWAY] Prolog-бот остановлен")
+       true)))
+  ([owner-channel]
+   (let [proc (dosync
+                (if (= (:owner @active-bot) owner-channel)
+                  (let [p (:proc @active-bot)]
+                    (ref-set active-bot {:proc nil :owner nil})
+                    p)
+                  nil))]
+     (when (kill-proc! proc)
+       (println "[GATEWAY] Prolog-бот остановлен")
+       true))))
 
 (defn launch-swipl [^File bot-dir bot-name]
   (loop [[exe & more] (swipl-candidates)
@@ -52,17 +75,21 @@
             proc
             (recur more (:err res))))))))
 
-(defn spawn-bot! [bot-proc-ref closed-ref bot-name channel]
+(defn spawn-bot! [closed-ref bot-name channel]
   (future
     (try
-      (when (stop-bot! bot-proc-ref)
+      (when (stop-bot!)
         (Thread/sleep 250))
-      (when-not @closed-ref
+      (when (and @bot-allowed? (not @closed-ref))
         (if-let [bot-dir (find-bot-dir)]
-          (let [^Process proc (launch-swipl bot-dir bot-name)]
-            (dosync (ref-set bot-proc-ref proc))
-            (if @closed-ref
-              (stop-bot! bot-proc-ref)
+          (let [^Process proc (launch-swipl bot-dir bot-name)
+                keep? (dosync
+                        (if (and @bot-allowed? (not @closed-ref))
+                          (do (ref-set active-bot {:proc proc :owner channel})
+                              true)
+                          false))]
+            (if-not keep?
+              (kill-proc! proc)
               (do
                 (println (str "[GATEWAY] Prolog-бот запущен: " bot-name))
                 (with-open [r (BufferedReader.
@@ -79,8 +106,7 @@
 
 (defn websocket-handler [request]
   (http/with-channel request channel
-    (let [bot-proc (ref nil)
-          closed?  (ref false)]
+    (let [closed? (ref false)]
       (try
         (let [socket (Socket. tcp-host tcp-port)
               reader (BufferedReader.
@@ -91,14 +117,24 @@
           (http/on-close channel
             (fn [_]
               (dosync (ref-set closed? true))
-              (stop-bot! bot-proc)
+              (stop-bot! channel)
               (.close socket)))
           (http/on-receive channel
             (fn [message]
-              (if (str/starts-with? message "SPAWN_BOT")
+              (cond
+                (str/starts-with? message "STOP_BOT")
+                (do
+                  (dosync (ref-set bot-allowed? false))
+                  (when (stop-bot!)
+                    (Thread/sleep 250)))
+
+                (str/starts-with? message "SPAWN_BOT")
                 (let [parts    (str/split (str/trim message) #"\s+" 2)
                       bot-name (or (second parts) "PrologBot")]
-                  (spawn-bot! bot-proc closed? bot-name channel))
+                  (dosync (ref-set bot-allowed? true))
+                  (spawn-bot! closed? bot-name channel))
+
+                :else
                 (.println writer message))))
           (future
             (try
@@ -116,5 +152,7 @@
           (http/close channel))))))
 
 (defn -main [& args]
+  (.addShutdownHook (Runtime/getRuntime)
+                    (Thread. ^Runnable (fn [] (stop-bot!))))
   (http/run-server websocket-handler {:port ws-port})
   (println (str "WebSocket gateway started on port " ws-port)))

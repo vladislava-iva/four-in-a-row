@@ -3,8 +3,8 @@ let myName = "";
 let myColor = null;
 let currentPlayer = null;
 let gameStatus = "waiting";
-let selectedMode = "bot";
-let botSpawnedForRound = false;
+let selectedMode = "human";
+let needBotSpawn = false;
 let serverResetReady = false;
 let reconnectPending = false;
 
@@ -97,12 +97,12 @@ function syncColorFromState(message) {
 function requestBotIfNeeded() {
     if (
         selectedMode === "bot" &&
+        needBotSpawn &&
         gameStatus === "waiting" &&
-        !botSpawnedForRound &&
         socket &&
         socket.readyState === WebSocket.OPEN
     ) {
-        botSpawnedForRound = true;
+        needBotSpawn = false;
         const botName = myName === "PrologBot" ? "PrologBot2" : "PrologBot";
         socket.send("SPAWN_BOT " + botName);
     }
@@ -114,8 +114,6 @@ function handleState(message) {
     const statusMatch = message.match(/:status :(waiting|playing|won|draw)/);
     const incomingStatus = statusMatch ? statusMatch[1] : null;
 
-    // Когда бот выходит после конца партии, сервер сбрасывает поле в :waiting —
-    // оставляем финальную позицию на экране до нажатия «Новая игра»
     if ((gameStatus === "won" || gameStatus === "draw") && incomingStatus === "waiting") {
         serverResetReady = true;
         return;
@@ -145,11 +143,13 @@ function handleState(message) {
     if (incomingStatus) {
         gameStatus = incomingStatus;
     }
-    if (gameStatus === "won" || gameStatus === "draw") {
-        newGameButton.style.display = "inline-block";
-    } else if (gameStatus === "playing") {
+    if (gameStatus === "playing") {
+        needBotSpawn = false;
         newGameButton.style.display = "none";
         serverResetReady = false;
+    } else if (gameStatus === "won" || gameStatus === "draw") {
+        needBotSpawn = false;
+        newGameButton.style.display = "inline-block";
     }
     requestBotIfNeeded();
     updateGameStatus();
@@ -163,7 +163,7 @@ function connect() {
     }
     myName = name;
     selectedMode = gameModeSelect.value;
-    botSpawnedForRound = false;
+    needBotSpawn = (selectedMode === "bot");
     serverResetReady = false;
     newGameButton.style.display = "none";
     showMessage("");
@@ -176,6 +176,9 @@ function connect() {
         document.getElementById("disconnectButton").disabled = false;
         playerNameInput.disabled = true;
         gameModeSelect.disabled = true;
+        if (selectedMode === "human") {
+            socket.send("STOP_BOT");
+        }
         socket.send("JOIN " + myName);
     };
     socket.onmessage = event => {
@@ -193,6 +196,7 @@ function connect() {
         }
         if (message.startsWith("WIN ")) {
             gameStatus = "won";
+            needBotSpawn = false;
             const winner = message.split(" ")[1];
             showMessage(winner === myColor.toUpperCase()
                 ? "Вы победили!"
@@ -203,6 +207,7 @@ function connect() {
         }
         if (message === "DRAW") {
             gameStatus = "draw";
+            needBotSpawn = false;
             showMessage("Ничья!");
             newGameButton.style.display = "inline-block";
             updateGameStatus();
@@ -233,7 +238,7 @@ function connect() {
         myColor = null;
         currentPlayer = null;
         gameStatus = "waiting";
-        botSpawnedForRound = false;
+        needBotSpawn = false;
         serverResetReady = false;
         document.getElementById("myColor").textContent = "—";
         updateGameStatus();
@@ -250,6 +255,7 @@ function connect() {
 
 function disconnect() {
     reconnectPending = false;
+    needBotSpawn = false;
     if (socket) {
         socket.close();
     }
@@ -260,7 +266,7 @@ function startNewGame() {
     showMessage("");
     if (selectedMode === "bot" && socket && socket.readyState === WebSocket.OPEN) {
         gameStatus = "waiting";
-        botSpawnedForRound = false;
+        needBotSpawn = true;
         serverResetReady = false;
         renderBoard(emptyBoard());
         requestBotIfNeeded();
