@@ -1,0 +1,39 @@
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Четыре в ряд</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <main class="container">
+        <h1>Четыре в ряд</h1>
+        <p class="subtitle">Соревнование двух игроков</p>
+
+        <section class="connection">
+            <input id="playerName" type="text"
+                   placeholder="Введите имя" maxlength="20">
+            <button id="connectButton">Подключиться</button>
+            <button id="disconnectButton" disabled>Отключиться</button>
+        </section>
+
+        <p id="connectionStatus">Не подключено</p>
+
+        <section class="game-info">
+            <p>Ваш цвет: <strong id="myColor">—</strong></p>
+            <p id="gameStatus">Ожидание игроков</p>
+        </section>
+
+        <section class="game">
+            <div id="columnButtons" class="column-buttons"></div>
+            <div id="board" class="board"></div>
+        </section>
+
+        <p id="message"></p>
+    </main>
+
+    <script src="app.js"></script>
+</body>
+</html>
