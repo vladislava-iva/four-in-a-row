@@ -1,185 +1,355 @@
-
 (ns four-in-a-row.network
-    (:require [four-in-a-row.state :as state]
-            [four-in-a-row.game :as game]
-            [clojure.string :as str])
-  (:import [java.net ServerSocket Socket]
-           [java.io BufferedReader InputStreamReader PrintWriter]
+  (:require [clojure.string :as str]
+            [four-in-a-row.state :as state]
+            [four-in-a-row.game :as game])
+  (:import [java.io BufferedReader
+            InputStreamReader
+            OutputStreamWriter
+            PrintWriter]
+           [java.net ServerSocket SocketException URLDecoder URLEncoder]
            [java.util UUID]))
 
 (def port 5050)
 
-;; Таблица сетевых подключений тоже хранится через STM
-(def connections (ref {}))
+(defonce connections (atom {}))
+(defonce server-socket (atom nil))
 
-;; Отправить сообщение одному клиенту
-(defn send-message [player-id message]
-  (when-let [writer (get @connections player-id)]
-    (.println ^PrintWriter writer message)))
+(defn- encode-token [value]
+  (URLEncoder/encode (str (or value "")) "UTF-8"))
 
-;; Отправить сообщение всем подключённым клиентам
-(defn broadcast [message]
-  (doseq [[_ writer] @connections]
-    (.println ^PrintWriter writer message)))
-;; Рассылка всем, кроме указанного игрока
-(defn broadcast-except [excluded-id message]
-  (doseq [[player-id writer] @connections
-          :when (not= player-id excluded-id)]
-    (.println ^PrintWriter writer message)))
+(defn- decode-token [value]
+  (try
+    (URLDecoder/decode value "UTF-8")
+    (catch Exception _ nil)))
 
-;; Рассылка актуального состояния игры
-(defn broadcast-state []
-  (broadcast (str "STATE " (pr-str (state/get-state)))))
+(defn- mark-legacy! [client-id]
+  (swap! connections assoc-in [client-id :legacy?] true))
 
-;; Обработка одной команды
+(defn- legacy-client? [client-id]
+  (boolean (get-in @connections [client-id :legacy?])))
 
-(defn handle-command [player-id command joined?]
-  (let [parts (str/split (str/trim command) #"\s+" 2)
-        action (str/lower-case (first parts))
-        argument (some-> (second parts) str/trim)]
+(defn- send-lines! [client-id lines]
+  (when-let [connection (get @connections client-id)]
+    (let [writer (:writer connection)]
+      (try
+        (locking writer
+          (doseq [line lines]
+            (.println ^PrintWriter writer (str line)))
+          (.flush ^PrintWriter writer)
+          (not (.checkError ^PrintWriter writer)))
+        (catch Exception _ false)))))
 
-    (case action
+(defn- send-line! [client-id line]
+  (send-lines! client-id [line]))
 
-      ("join" "подключиться")
-      (cond
-        joined?
-        (do
-          (send-message player-id "ERROR Already joined")
-          [true true])
+(defn- send-error! [client-id text]
+  (send-line! client-id (str "ERROR " text)))
 
-        (str/blank? argument)
-        (do
-          (send-message player-id "ERROR Enter your name")
-          [true false])
+(defn- room-list-lines []
+  (vec
+    (concat
+      ["ROOMS_BEGIN"]
+      (map (fn [room]
+             (str "ROOM "
+                  (:id room) " "
+                  (encode-token (:name room)) " "
+                  (name (:status room)) " "
+                  (:player-count room) " "
+                  (:spectator-count room)))
+           (state/list-rooms))
+      ["ROOMS_END"])))
 
-        :else
-        (let [result (state/register-player! player-id argument)]
-          (if (:success result)
-            (do
-              (send-message
-               player-id
-               (str "WELCOME "
-                    (str/upper-case
-                     (name (get-in result [:player :color])))))
+(defn- send-room-list! [client-id]
+  (send-lines! client-id (room-list-lines)))
 
-              (broadcast-except player-id "PLAYER_JOINED")
+(defn- broadcast-lobby! []
+  (let [lines (room-list-lines)]
+    (doseq [[client-id conn] @connections
+            :when (not (:legacy? conn))]
+      (send-lines! client-id lines))))
 
-              (when (= :playing (:status (state/get-state)))
-                (broadcast "STARTED"))
+(defn- room-state-line [room-id]
+  (when-let [room (state/public-room-state room-id)]
+    (str "ROOM_STATE " (pr-str room))))
 
-              (broadcast-state)
+(defn- legacy-state-line [room-id]
+  (when-let [room (state/legacy-room-state room-id)]
+    (str "STATE " (pr-str room))))
 
-              [true true])
+(defn- send-room-state! [client-id room-id]
+  (if (legacy-client? client-id)
+    (when-let [line (legacy-state-line room-id)]
+      (send-line! client-id line))
+    (when-let [line (room-state-line room-id)]
+      (send-line! client-id line))))
 
-            (do
-              (send-message player-id
-                            (str "ERROR " (:error result)))
-              [true false]))))
+(defn- broadcast-room-state! [room-id]
+  (let [web-line (room-state-line room-id)
+        bot-line (legacy-state-line room-id)]
+    (doseq [client-id (state/room-member-ids room-id)]
+      (if (legacy-client? client-id)
+        (when bot-line (send-line! client-id bot-line))
+        (when web-line (send-line! client-id web-line))))))
 
-      ("state" "состояние")
-      (if joined?
-        (do
-          (send-message player-id (pr-str (state/get-state)))
-          [true true])
-        (do
-          (send-message player-id "ERROR Join first")
-          [true false]))
+(defn- broadcast-to-room! [room-id line]
+  (doseq [client-id (state/room-member-ids room-id)
+          :when (not (legacy-client? client-id))]
+    (send-line! client-id line)))
 
-      ("quit" "выйти")
+(defn- notify-legacy-finish! [room-id status winner]
+  (let [line (cond
+               (= status :won) (str "WIN " (str/upper-case (name winner)))
+               (= status :draw) "DRAW"
+               :else nil)]
+    (when line
+      (doseq [client-id (state/room-member-ids room-id)
+              :when (legacy-client? client-id)]
+        (send-line! client-id line)))))
+
+(defn- chat-line [message]
+  (str "CHAT "
+       (encode-token (:name message)) " "
+       (encode-token (:text message))))
+
+(defn- send-chat-history! [client-id room-id]
+  (when-not (legacy-client? client-id)
+    (when-let [room (state/room-state room-id)]
+      (send-lines! client-id
+                   (map chat-line (:chat room))))))
+
+(defn- enter-room! [client-id result role]
+  (if-not (:success result)
+    (do
+      (send-error! client-id (:error result))
+      true)
+    (let [room-id (:room-id result)
+          color (:color result)
+          color-text (if color
+                       (str/upper-case (name color))
+                       "-")]
+      (send-line! client-id
+                  (str "ROOM_JOINED "
+                       room-id " "
+                       (name role) " "
+                       color-text))
+      (broadcast-room-state! room-id)
+      (send-chat-history! client-id room-id)
+      (broadcast-lobby!)
+      true)))
+
+(defn- enter-legacy-room! [client-id result]
+  (if-not (:success result)
+    (do
+      (send-error! client-id (:error result))
+      true)
+    (let [room-id (:room-id result)
+          color-text (str/upper-case (name (:color result)))]
+      (mark-legacy! client-id)
+      (send-line! client-id (str "WELCOME " color-text))
+      (broadcast-room-state! room-id)
+      (broadcast-lobby!)
+      true)))
+
+(defn- parse-column [parts]
+  (try
+    (Long/parseLong (nth parts 1))
+    (catch Exception _ nil)))
+
+(defn- handle-command! [client-id line]
+  (let [parts (if (str/blank? line)
+                []
+                (str/split (str/trim line) #"\s+"))
+        command (some-> (first parts) str/upper-case)]
+    (cond
+      (= command "LIST_ROOMS")
       (do
-        (send-message player-id "BYE")
-        [false joined?])
+        (send-room-list! client-id)
+        true)
 
-        ("move" "ход")
-        (if-not joined?
-        (do
-            (send-message player-id "ERROR Join first")
-            [true false])
-
-        (if (str/blank? argument)
+      (= command "CREATE_ROOM")
+      (if (= 3 (count parts))
+        (let [room-name (decode-token (nth parts 1))
+              player-name (decode-token (nth parts 2))]
+          (if (and room-name player-name)
+            (enter-room! client-id
+                         (state/create-room! client-id room-name player-name)
+                         :player)
             (do
-            (send-message player-id "ERROR Enter column number")
-            [true true])
+              (send-error! client-id "Invalid room or player name")
+              true)))
+        (do
+          (send-error! client-id "Usage: CREATE_ROOM <room-name> <player-name>")
+          true))
 
-            (let [column (try
-                        (Integer/parseInt argument)
-                        (catch NumberFormatException _ nil))]
+      (= command "JOIN_ROOM")
+      (if (= 3 (count parts))
+        (let [player-name (decode-token (nth parts 2))]
+          (if player-name
+            (enter-room! client-id
+                         (state/join-player! (nth parts 1) client-id player-name)
+                         :player)
+            (do
+              (send-error! client-id "Invalid player name")
+              true)))
+        (do
+          (send-error! client-id "Usage: JOIN_ROOM <room-id> <player-name>")
+          true))
 
-            (if (nil? column)
-                (do
-                (send-message player-id "ERROR Column must be a number")
-                [true true])
+      (= command "WATCH_ROOM")
+      (if (= 3 (count parts))
+        (let [spectator-name (decode-token (nth parts 2))]
+          (if spectator-name
+            (enter-room! client-id
+                         (state/watch-room! (nth parts 1) client-id spectator-name)
+                         :spectator)
+            (do
+              (send-error! client-id "Invalid spectator name")
+              true)))
+        (do
+          (send-error! client-id "Usage: WATCH_ROOM <room-id> <name>")
+          true))
 
-                (let [result
-                    (state/make-player-move!
-                    player-id column game/make-move)]
+      (= command "JOIN")
+      (let [player-name (str/trim (str/join " " (rest parts)))]
+        (if (str/blank? player-name)
+          (do
+            (send-error! client-id "Enter your name")
+            true)
+          (enter-legacy-room! client-id
+                              (state/join-or-create-room! client-id player-name))))
 
-                (if (:success result)
-                    (do
-                    (broadcast-state)
+      (= command "MOVE")
+      (let [result (state/make-player-move!
+                     client-id
+                     (parse-column parts)
+                     game/make-move)]
+        (if (:success result)
+          (do
+            (broadcast-room-state! (:room-id result))
+            (notify-legacy-finish! (:room-id result)
+                                   (:status result)
+                                   (:winner result))
+            (broadcast-lobby!)
+            true)
+          (do
+            (send-error! client-id (:error result))
+            true)))
 
-                    (case (:status result)
-                        :won
-                        (broadcast
-                        (str "WIN " (str/upper-case (name (:winner result)))))
+      (= command "NEW_GAME")
+      (let [result (state/reset-room! client-id)]
+        (if (:success result)
+          (do
+            (broadcast-room-state! (:room-id result))
+            (broadcast-lobby!)
+            true)
+          (do
+            (send-error! client-id (:error result))
+            true)))
 
-                        :draw
-                        (broadcast "DRAW")
+      (= command "CHAT")
+      (let [encoded-text (str/join " " (rest parts))
+            text (decode-token encoded-text)
+            result (state/add-chat! client-id text)]
+        (if (:success result)
+          (do
+            (broadcast-to-room! (:room-id result)
+                                (chat-line (:message result)))
+            true)
+          (do
+            (send-error! client-id (:error result))
+            true)))
 
-                        nil)
+      (= command "STATE")
+      (if-let [membership (state/client-membership client-id)]
+        (do
+          (send-room-state! client-id (:room-id membership))
+          true)
+        (do
+          (send-error! client-id "Join or watch a room first")
+          true))
 
-                    [true true])
+      (= command "LEAVE_ROOM")
+      (let [result (state/leave-room! client-id)]
+        (send-line! client-id "LEFT_ROOM")
+        (when-let [room-id (:room-id result)]
+          (broadcast-room-state! room-id))
+        (broadcast-lobby!)
+        true)
 
-                    (do
-                    (send-message player-id
-                                    (str "ERROR " (:error result)))
-                    [true true])))))))
-
-
+      (= command "QUIT")
       (do
-        (send-message player-id "ERROR Unknown command")
-        [true joined?]))))
+        (send-line! client-id "BYE")
+        false)
 
-;; Обслуживание одного клиента
+      :else
+      (do
+        (send-error! client-id "Unknown command")
+        true))))
 
-(defn handle-client [^Socket socket]
-  (let [player-id (str (UUID/randomUUID))
-        reader (BufferedReader.
-                (InputStreamReader. (.getInputStream socket) "UTF-8"))
-        writer (PrintWriter. (.getOutputStream socket) true)]
+(defn- disconnect-client! [client-id]
+  (let [old-membership (state/client-membership client-id)
+        was-player? (= :player (:role old-membership))]
+    (swap! connections dissoc client-id)
+    (let [result (state/leave-room! client-id)]
+      (when-let [room-id (:room-id result)]
+        (when was-player?
+          (doseq [member-id (state/room-member-ids room-id)
+                  :when (legacy-client? member-id)]
+            (send-line! member-id "PLAYER_LEFT")))
+        (broadcast-room-state! room-id))
+      (broadcast-lobby!))))
 
-    (dosync
-      (alter connections assoc player-id writer))
-
+(defn- serve-client [socket]
+  (let [client-id (str (UUID/randomUUID))]
     (try
-      (.println writer "CONNECTED")
+      (let [reader (BufferedReader.
+                     (InputStreamReader. (.getInputStream socket) "UTF-8"))
+            writer (PrintWriter.
+                     (OutputStreamWriter. (.getOutputStream socket) "UTF-8")
+                     true)
+            connection {:id client-id
+                        :socket socket
+                        :reader reader
+                        :writer writer}]
+        (swap! connections assoc client-id connection)
+        (try
+          (send-line! client-id "CONNECTED")
+          (loop []
+            (when-let [line (.readLine ^BufferedReader reader)]
+              (when (handle-command! client-id line)
+                (recur))))
+          (catch Exception e
+            (println (str "Client connection error: " (.getMessage e))))
+          (finally
+            (disconnect-client! client-id)
+            (try (.close reader) (catch Exception _ nil))
+            (try (.close writer) (catch Exception _ nil))
+            (try (.close socket) (catch Exception _ nil)))))
+      (catch Exception e
+        (println (str "Could not open client connection: " (.getMessage e)))
+        (try (.close socket) (catch Exception _ nil))))))
 
-      (loop [joined? false]
-        (when-let [line (.readLine reader)]
-          (let [[continue? new-joined?]
-                (handle-command player-id line joined?)]
-
-            (when continue?
-              (recur new-joined?)))))
-
-      (finally
-        (dosync
-          (alter connections dissoc player-id))
-
-        (when (state/remove-player! player-id)
-          (broadcast "PLAYER_LEFT")
-          (broadcast-state))
-
-        (.close socket)))))
-
-;; Запуск TCP-сервера
 (defn start-server []
-  (with-open [server (ServerSocket. port)]
-    (println (str "Server started on port " port))
-    (while true
-      (let [socket (.accept server)]
-        (future
-          (handle-client socket))))))
+  (let [server (ServerSocket. port)]
+    (reset! server-socket server)
+    (println (str "TCP server listening on port " port))
+    (try
+      (while (not (.isClosed server))
+        (try
+          (let [socket (.accept server)]
+            (future (serve-client socket)))
+          (catch SocketException e
+            (when-not (.isClosed server)
+              (println (str "Accept error: " (.getMessage e)))))))
+      (finally
+        (reset! server-socket nil)))))
 
-(defn -main [& args]
-  (start-server))
+(defn stop-server! []
+  (when-let [server @server-socket]
+    (try
+      (.close server)
+      (catch Exception _ nil)))
+  (doseq [[_ connection] @connections]
+    (try
+      (.close ^java.net.Socket (:socket connection))
+      (catch Exception _ nil))))

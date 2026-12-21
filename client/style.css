@@ -119,3 +119,92 @@ button:disabled {
     min-height: 24px;
     font-weight: bold;
 }
+
+[hidden] {
+    display: none !important;
+}
+
+.container {
+    width: min(95%, 850px);
+}
+
+.panel {
+    margin: 20px auto;
+    padding: 20px;
+    background: #fff;
+    border-radius: 12px;
+    box-shadow: 0 3px 14px #00000012;
+}
+
+.create-room,
+.room-heading,
+.room-card,
+.room-actions,
+.chat-input {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.create-room {
+    margin-bottom: 16px;
+}
+
+.create-room input,
+.chat-input input {
+    flex: 1;
+}
+
+.rooms-list {
+    display: grid;
+    gap: 10px;
+    text-align: left;
+}
+
+.room-card {
+    padding: 12px;
+    border: 1px solid #d7dbea;
+    border-radius: 8px;
+}
+
+.room-details p {
+    margin: 5px 0 0;
+    color: #687087;
+}
+
+.room-actions {
+    flex-wrap: wrap;
+}
+
+button.secondary {
+    background: #777f91;
+}
+
+.room-heading {
+    text-align: left;
+}
+
+.room-heading h2,
+.room-heading p {
+    margin: 4px 0;
+}
+
+.game {
+    margin-top: 16px;
+}
+
+.chat {
+    margin-top: 22px;
+    text-align: left;
+}
+
+.chat-messages {
+    height: 180px;
+    overflow-y: auto;
+    padding: 10px 10px 10px 30px;
+    background: #f5f6fa;
+    border: 1px solid #d7dbea;
+    border-radius: 8px;
+    overflow-wrap: anywhere;
+}

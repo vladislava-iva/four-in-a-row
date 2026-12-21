@@ -1,10 +1,5 @@
 :- module(parser, [server_message/3]).
 
-/* DCG-грамматика сообщений сервера «Четыре в ряд».
-   Разбирает строки протокола и состояние в формате EDN
-   (Clojure pr-str), которое сервер присылает в STATE. */
-
-% ---------- Сообщения протокола ----------
 server_message(connected)      --> "CONNECTED", eos.
 server_message(welcome(C))     --> "WELCOME ", color(C), eos.
 server_message(started)        --> "STARTED", eos.
@@ -22,13 +17,11 @@ server_message(state(map(KV))) --> edn(map(KV)), eos.
 color(red)    --> "RED".
 color(yellow) --> "YELLOW".
 
-% ---------- Общие нетерминалы ----------
 eos([], []).
 
 rest([C|Cs]) --> [C], rest(Cs).
 rest([])     --> [].
 
-% ---------- Подмножество EDN ----------
 edn(V) --> ws, edn_value(V), ws.
 
 edn_value(map(Ps)) --> "{", edn_pairs(Ps), "}".

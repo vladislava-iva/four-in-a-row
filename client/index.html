@@ -5,47 +5,67 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Четыре в ряд</title>
     <link rel="stylesheet" href="style.css">
-    <style>
-        #gameMode {
-            padding: 8px 12px;
-            font-size: 1rem;
-            border-radius: 6px;
-            border: 1px solid #ccc;
-            background: #fff;
-            cursor: pointer;
-        }
-        #gameMode:disabled {
-            opacity: 0.6;
-            cursor: default;
-        }
-    </style>
 </head>
 <body>
-    <main class="container">
-        <h1>Четыре в ряд</h1>
-        <p class="subtitle">Соревнование двух игроков</p>
-        <section class="connection">
-            <input id="playerName" type="text"
-                   placeholder="Введите имя" maxlength="20">
-            <select id="gameMode">
-                <option value="human">Два игрока</option>
-                <option value="bot">Против бота</option>
-            </select>
-            <button id="connectButton">Подключиться</button>
-            <button id="disconnectButton" disabled>Отключиться</button>
-            <button id="newGameButton" style="display: none;">Новая игра</button>
-        </section>
-        <p id="connectionStatus">Не подключено</p>
-        <section class="game-info">
-            <p>Ваш цвет: <strong id="myColor">—</strong></p>
-            <p id="gameStatus">Ожидание игроков</p>
-        </section>
+<main class="container">
+    <h1>Четыре в ряд</h1>
+    <p class="subtitle">Создайте комнату, играйте или наблюдайте</p>
+
+    <section class="connection">
+        <input id="playerName" type="text"
+               placeholder="Ваше имя" maxlength="24">
+        <button id="connectButton">Войти в лобби</button>
+        <button id="disconnectButton" disabled>Отключиться</button>
+    </section>
+
+    <p id="connectionStatus">Не подключено</p>
+    <p id="message" role="status"></p>
+
+    <section id="lobby" class="panel" hidden>
+        <h2>Лобби</h2>
+        <div class="create-room">
+            <input id="roomName" type="text"
+                   placeholder="Название комнаты" maxlength="60">
+            <button id="createRoomButton" disabled>
+                Создать комнату
+            </button>
+        </div>
+        <div id="roomsList" class="rooms-list">
+            Комнат пока нет
+        </div>
+    </section>
+
+    <section id="roomPanel" class="panel" hidden>
+        <div class="room-heading">
+            <div>
+                <h2 id="roomTitle">Комната</h2>
+                <p id="roleLabel"></p>
+            </div>
+            <button id="leaveRoomButton" class="secondary">
+                Выйти в лобби
+            </button>
+        </div>
+
+        <p id="roomMembers"></p>
+        <p id="gameStatus">Ожидание игроков</p>
+
         <section class="game">
             <div id="columnButtons" class="column-buttons"></div>
             <div id="board" class="board"></div>
         </section>
-        <p id="message"></p>
-    </main>
-    <script src="app.js?v=2"></script>
+
+        <section class="chat">
+            <h3>Чат комнаты</h3>
+            <ul id="chatMessages" class="chat-messages"></ul>
+            <div class="chat-input">
+                <input id="chatInput" type="text"
+                       placeholder="Сообщение" maxlength="500">
+                <button id="sendChatButton">Отправить</button>
+            </div>
+        </section>
+    </section>
+</main>
+
+<script src="app.js?v=3"></script>
 </body>
 </html>

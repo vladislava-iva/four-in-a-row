@@ -2,14 +2,13 @@
   (:require [org.httpkit.server :as http]
             [clojure.string :as str])
   (:import [java.net Socket]
-           [java.io BufferedReader File InputStreamReader PrintWriter]
+           [java.io BufferedReader File InputStreamReader OutputStreamWriter PrintWriter]
            [java.util.concurrent TimeUnit]))
 
 (def tcp-host "127.0.0.1")
 (def tcp-port 5050)
 (def ws-port 8080)
 
-;; Общее состояние запущенного бота на весь шлюз
 (def active-bot (ref {:proc nil :owner nil}))
 (def bot-allowed? (ref false))
 
@@ -67,10 +66,8 @@
         (doto (.environment pb)
           (.put "LANG" "en_US.UTF-8")
           (.put "LC_ALL" "en_US.UTF-8"))
-        (let [res (try
-                    {:ok (.start pb)}
-                    (catch Exception e
-                      {:err e}))]
+        (let [res (try {:ok (.start pb)}
+                       (catch Exception e {:err e}))]
           (if-let [proc (:ok res)]
             proc
             (recur more (:err res))))))))
@@ -110,15 +107,15 @@
       (try
         (let [socket (Socket. tcp-host tcp-port)
               reader (BufferedReader.
-                      (InputStreamReader.
-                       (.getInputStream socket) "UTF-8"))
+                       (InputStreamReader. (.getInputStream socket) "UTF-8"))
               writer (PrintWriter.
-                      (.getOutputStream socket) true)]
+                       (OutputStreamWriter. (.getOutputStream socket) "UTF-8")
+                       true)]
           (http/on-close channel
             (fn [_]
               (dosync (ref-set closed? true))
               (stop-bot! channel)
-              (.close socket)))
+              (try (.close socket) (catch Exception _ nil))))
           (http/on-receive channel
             (fn [message]
               (cond
@@ -145,10 +142,9 @@
               (catch Exception _
                 nil)
               (finally
-                (.close socket)))))
+                (try (.close socket) (catch Exception _ nil))))))
         (catch Exception e
-          (http/send! channel
-                      (str "ERROR " (.getMessage e)))
+          (http/send! channel (str "ERROR " (.getMessage e)))
           (http/close channel))))))
 
 (defn -main [& args]

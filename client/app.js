@@ -1,291 +1,480 @@
 let socket = null;
-let myName = "";
+let myRole = null;
 let myColor = null;
+let currentRoomId = null;
 let currentPlayer = null;
+let currentWinner = null;
 let gameStatus = "waiting";
-let selectedMode = "human";
-let needBotSpawn = false;
-let serverResetReady = false;
-let reconnectPending = false;
+let playerCount = 0;
+let spectatorCount = 0;
+
+let rooms = [];
+let readingRoomList = false;
 
 const boardElement = document.getElementById("board");
 const columnButtons = document.getElementById("columnButtons");
 const messageElement = document.getElementById("message");
-const newGameButton = document.getElementById("newGameButton");
-const gameModeSelect = document.getElementById("gameMode");
-const playerNameInput = document.getElementById("playerName");
 
-function showMessage(message) {
-    messageElement.textContent = message;
+function showMessage(text) {
+    messageElement.textContent = text || "";
 }
 
-function emptyBoard() {
-    return Array.from({ length: 6 }, () => Array(7).fill(null));
+function sendCommand(command) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+        showMessage("Нет подключения к серверу");
+        return false;
+    }
+    socket.send(command);
+    return true;
 }
 
-function renderBoard(board) {
-    boardElement.innerHTML = "";
-    board.forEach(row => {
-        row.forEach(cell => {
-            const element = document.createElement("div");
-            element.className = "cell";
-            if (cell === "red") {
-                element.classList.add("red");
-            } else if (cell === "yellow") {
-                element.classList.add("yellow");
-            }
-            boardElement.appendChild(element);
-        });
-    });
-    renderColumnButtons();
+function getPlayerName() {
+    return document.getElementById("playerName").value.trim();
 }
 
-function renderColumnButtons() {
-    columnButtons.innerHTML = "";
-    for (let column = 1; column <= 7; column++) {
-        const button = document.createElement("button");
-        button.textContent = "↓";
-        button.disabled =
-            !socket ||
-            socket.readyState !== WebSocket.OPEN ||
-            gameStatus !== "playing" ||
-            currentPlayer !== myColor;
-        button.addEventListener("click", () => {
-            if (socket && socket.readyState === WebSocket.OPEN) {
-                socket.send("MOVE " + column);
-            }
-        });
-        columnButtons.appendChild(button);
-    }
+function encodeToken(text) {
+    return encodeURIComponent(text);
 }
 
-function updateGameStatus() {
-    const statusElement = document.getElementById("gameStatus");
-    if (gameStatus === "waiting") {
-        statusElement.textContent =
-            selectedMode === "bot" && socket && socket.readyState === WebSocket.OPEN
-                ? "Подключение бота..."
-                : "Ожидание второго игрока";
-    } else if (gameStatus === "playing") {
-        statusElement.textContent =
-            currentPlayer === myColor
-                ? "Ваш ход!"
-                : "Ход соперника";
-    } else if (gameStatus === "won") {
-        statusElement.textContent = "Игра завершена";
-    } else if (gameStatus === "draw") {
-        statusElement.textContent = "Ничья!";
+function decodeToken(text) {
+    try {
+        // Clojure URLEncoder представляет пробел как '+'
+        return decodeURIComponent(text.replace(/\+/g, " "));
+    } catch (_) {
+        return text;
     }
-    renderColumnButtons();
-}
-
-function syncColorFromState(message) {
-    const entries = [...message.matchAll(/\{([^{}]+)\}/g)];
-    for (const entry of entries) {
-        const body = entry[1];
-        const nameMatch = body.match(/:name "([^"]*)"/);
-        const colorMatch = body.match(/:color :(red|yellow)/);
-        if (nameMatch && colorMatch && nameMatch[1] === myName) {
-            myColor = colorMatch[1];
-            document.getElementById("myColor").textContent =
-                myColor === "red" ? "Красный" : "Жёлтый";
-            break;
-        }
-    }
-}
-
-function requestBotIfNeeded() {
-    if (
-        selectedMode === "bot" &&
-        needBotSpawn &&
-        gameStatus === "waiting" &&
-        socket &&
-        socket.readyState === WebSocket.OPEN
-    ) {
-        needBotSpawn = false;
-        const botName = myName === "PrologBot" ? "PrologBot2" : "PrologBot";
-        socket.send("SPAWN_BOT " + botName);
-    }
-}
-
-function handleState(message) {
-    syncColorFromState(message);
-
-    const statusMatch = message.match(/:status :(waiting|playing|won|draw)/);
-    const incomingStatus = statusMatch ? statusMatch[1] : null;
-
-    if ((gameStatus === "won" || gameStatus === "draw") && incomingStatus === "waiting") {
-        serverResetReady = true;
-        return;
-    }
-
-    const boardMatch = message.match(/:board (\[\[.*?\]\])/);
-    if (!boardMatch) return;
-    const rowMatches = [
-        ...boardMatch[1].matchAll(
-            /\[(?:nil|:red|:yellow)(?:\s+(?:nil|:red|:yellow))*\]/g
-        )
-    ];
-    const board = rowMatches.map(match =>
-        match[0].slice(1, -1).trim().split(/\s+/).map(cell => {
-            if (cell === ":red") return "red";
-            if (cell === ":yellow") return "yellow";
-            return null;
-        })
-    );
-    if (board.length === 6) {
-        renderBoard(board);
-    }
-    const playerMatch = message.match(/:current-player :(red|yellow)/);
-    if (playerMatch) {
-        currentPlayer = playerMatch[1];
-    }
-    if (incomingStatus) {
-        gameStatus = incomingStatus;
-    }
-    if (gameStatus === "playing") {
-        needBotSpawn = false;
-        newGameButton.style.display = "none";
-        serverResetReady = false;
-    } else if (gameStatus === "won" || gameStatus === "draw") {
-        needBotSpawn = false;
-        newGameButton.style.display = "inline-block";
-    }
-    requestBotIfNeeded();
-    updateGameStatus();
 }
 
 function connect() {
-    const name = playerNameInput.value.trim();
-    if (!name) {
-        showMessage("Введите имя игрока");
+    if (socket &&
+        (socket.readyState === WebSocket.OPEN ||
+         socket.readyState === WebSocket.CONNECTING)) {
         return;
     }
-    myName = name;
-    selectedMode = gameModeSelect.value;
-    needBotSpawn = (selectedMode === "bot");
-    serverResetReady = false;
-    newGameButton.style.display = "none";
-    showMessage("");
 
-    socket = new WebSocket("ws://localhost:8080");
+    const name = getPlayerName();
+    if (!name) {
+        showMessage("Введите имя");
+        return;
+    }
+
+    socket = new WebSocket("ws://127.0.0.1:8080");
+
     socket.onopen = () => {
         document.getElementById("connectionStatus").textContent =
             "Подключено к серверу";
         document.getElementById("connectButton").disabled = true;
         document.getElementById("disconnectButton").disabled = false;
-        playerNameInput.disabled = true;
-        gameModeSelect.disabled = true;
-        if (selectedMode === "human") {
-            socket.send("STOP_BOT");
-        }
-        socket.send("JOIN " + myName);
+        document.getElementById("playerName").disabled = true;
+        document.getElementById("lobby").hidden = false;
+        document.getElementById("createRoomButton").disabled = false;
+
+        sendCommand("LIST_ROOMS");
     };
+
     socket.onmessage = event => {
-        const message = event.data;
-        if (message.startsWith("WELCOME ")) {
-            myColor = message.split(" ")[1].toLowerCase();
-            document.getElementById("myColor").textContent =
-                myColor === "red" ? "Красный" : "Жёлтый";
-            renderColumnButtons();
-            return;
-        }
-        if (message.startsWith("STATE ")) {
-            handleState(message);
-            return;
-        }
-        if (message.startsWith("WIN ")) {
-            gameStatus = "won";
-            needBotSpawn = false;
-            const winner = message.split(" ")[1];
-            showMessage(winner === myColor.toUpperCase()
-                ? "Вы победили!"
-                : "Победил соперник!");
-            newGameButton.style.display = "inline-block";
-            updateGameStatus();
-            return;
-        }
-        if (message === "DRAW") {
-            gameStatus = "draw";
-            needBotSpawn = false;
-            showMessage("Ничья!");
-            newGameButton.style.display = "inline-block";
-            updateGameStatus();
-            return;
-        }
-        if (message === "PLAYER_LEFT") {
-            if (gameStatus !== "won" && gameStatus !== "draw") {
-                showMessage("Соперник покинул игру");
-            }
-            return;
-        }
-        if (message.startsWith("ERROR ")) {
-            showMessage(message.substring(6));
-            return;
-        }
-        if (message === "STARTED") {
-            showMessage("Игра началась!");
-        }
+        handleServerMessage(String(event.data));
     };
+
+    socket.onerror = () => {
+        showMessage("Ошибка WebSocket-подключения");
+    };
+
     socket.onclose = () => {
         document.getElementById("connectionStatus").textContent =
             "Соединение закрыто";
         document.getElementById("connectButton").disabled = false;
         document.getElementById("disconnectButton").disabled = true;
-        playerNameInput.disabled = false;
-        gameModeSelect.disabled = false;
-        newGameButton.style.display = "none";
+        document.getElementById("playerName").disabled = false;
+        document.getElementById("createRoomButton").disabled = true;
+        document.getElementById("lobby").hidden = true;
+        document.getElementById("roomPanel").hidden = true;
+
+        socket = null;
+        myRole = null;
         myColor = null;
+        currentRoomId = null;
         currentPlayer = null;
         gameStatus = "waiting";
-        needBotSpawn = false;
-        serverResetReady = false;
-        document.getElementById("myColor").textContent = "—";
-        updateGameStatus();
 
-        if (reconnectPending) {
-            reconnectPending = false;
-            connect();
-        }
-    };
-    socket.onerror = () => {
-        showMessage("Ошибка подключения к WebSocket");
+        updateGameStatus();
     };
 }
 
 function disconnect() {
-    reconnectPending = false;
-    needBotSpawn = false;
     if (socket) {
         socket.close();
     }
 }
 
-function startNewGame() {
-    newGameButton.style.display = "none";
+function createRoom() {
+    const playerName = getPlayerName();
+    const input = document.getElementById("roomName");
+    const roomName = input.value.trim() || `Игра ${playerName}`;
+
+    sendCommand(
+        `CREATE_ROOM ${encodeToken(roomName)} ${encodeToken(playerName)}`
+    );
+}
+
+function joinRoom(roomId) {
+    const name = getPlayerName();
+    sendCommand(`JOIN_ROOM ${roomId} ${encodeToken(name)}`);
+}
+
+function watchRoom(roomId) {
+    const name = getPlayerName();
+    sendCommand(`WATCH_ROOM ${roomId} ${encodeToken(name)}`);
+}
+
+function leaveRoom() {
+    sendCommand("LEAVE_ROOM");
+}
+
+function renderRooms() {
+    const list = document.getElementById("roomsList");
+    list.innerHTML = "";
+
+    if (rooms.length === 0) {
+        list.textContent = "Комнат пока нет. Создайте первую.";
+        return;
+    }
+
+    for (const room of rooms) {
+        const card = document.createElement("article");
+        card.className = "room-card";
+
+        const details = document.createElement("div");
+        details.className = "room-details";
+
+        const title = document.createElement("strong");
+        title.textContent = room.name;
+
+        const info = document.createElement("p");
+        info.textContent =
+            `${statusText(room.status)} · ` +
+            `${room.playerCount}/2 игроков · ` +
+            `${room.spectatorCount} зрителей`;
+
+        details.appendChild(title);
+        details.appendChild(info);
+
+        const actions = document.createElement("div");
+        actions.className = "room-actions";
+
+        const playButton = document.createElement("button");
+        playButton.textContent = "Играть";
+        playButton.disabled = room.playerCount >= 2;
+        playButton.addEventListener("click", () => joinRoom(room.id));
+
+        const watchButton = document.createElement("button");
+        watchButton.textContent = "Наблюдать";
+        watchButton.className = "secondary";
+        watchButton.addEventListener("click", () => watchRoom(room.id));
+
+        actions.appendChild(playButton);
+        actions.appendChild(watchButton);
+        card.appendChild(details);
+        card.appendChild(actions);
+        list.appendChild(card);
+    }
+}
+
+function statusText(status) {
+    switch (status) {
+        case "waiting": return "Ожидание второго игрока";
+        case "playing": return "Игра идёт";
+        case "won": return "Игра завершена";
+        case "draw": return "Ничья";
+        default: return status;
+    }
+}
+
+function handleServerMessage(message) {
+    if (message === "CONNECTED") {
+        return;
+    }
+
+    if (message === "ROOMS_BEGIN") {
+        readingRoomList = true;
+        rooms = [];
+        return;
+    }
+
+    if (message === "ROOMS_END") {
+        readingRoomList = false;
+        renderRooms();
+        return;
+    }
+
+    if (readingRoomList && message.startsWith("ROOM ")) {
+        const match =
+            message.match(/^ROOM (\S+) (\S+) (\w+) (\d+) (\d+)$/);
+
+        if (match) {
+            rooms.push({
+                id: match[1],
+                name: decodeToken(match[2]),
+                status: match[3],
+                playerCount: Number(match[4]),
+                spectatorCount: Number(match[5])
+            });
+        }
+        return;
+    }
+
+    if (message.startsWith("ROOM_JOINED ")) {
+        handleRoomJoined(message);
+        return;
+    }
+
+    if (message.startsWith("ROOM_STATE ")) {
+        handleRoomState(message);
+        return;
+    }
+
+    if (message.startsWith("CHAT ")) {
+        handleChatMessage(message);
+        return;
+    }
+
+    if (message === "LEFT_ROOM") {
+        currentRoomId = null;
+        myRole = null;
+        myColor = null;
+        currentPlayer = null;
+        currentWinner = null;
+        gameStatus = "waiting";
+
+        document.getElementById("roomPanel").hidden = true;
+        document.getElementById("lobby").hidden = false;
+        showMessage("Вы вернулись в лобби");
+        updateGameStatus();
+        sendCommand("LIST_ROOMS");
+        return;
+    }
+
+    if (message.startsWith("ERROR ")) {
+        showMessage(message.substring(6));
+        return;
+    }
+
+    if (message === "BYE") {
+        disconnect();
+    }
+}
+
+function handleRoomJoined(message) {
+    const match =
+        message.match(/^ROOM_JOINED (\S+) (player|spectator) (RED|YELLOW|-)$/);
+
+    if (!match) {
+        showMessage("Не удалось прочитать ответ сервера о комнате");
+        return;
+    }
+
+    currentRoomId = match[1];
+    myRole = match[2];
+    myColor = match[3] === "-" ? null : match[3].toLowerCase();
+
+    const room = rooms.find(item => item.id === currentRoomId);
+    document.getElementById("roomTitle").textContent =
+        room ? room.name : `Комната ${currentRoomId}`;
+
+    document.getElementById("roleLabel").textContent =
+        myRole === "player"
+            ? `Вы игрок, цвет: ${colorText(myColor)}`
+            : "Вы наблюдатель. Вы можете смотреть игру и писать в чат.";
+
+    document.getElementById("lobby").hidden = true;
+    document.getElementById("roomPanel").hidden = false;
+    document.getElementById("chatMessages").innerHTML = "";
+
     showMessage("");
-    if (selectedMode === "bot" && socket && socket.readyState === WebSocket.OPEN) {
-        gameStatus = "waiting";
-        needBotSpawn = true;
-        serverResetReady = false;
-        renderBoard(emptyBoard());
-        requestBotIfNeeded();
-        updateGameStatus();
-    } else if (serverResetReady && socket && socket.readyState === WebSocket.OPEN) {
-        gameStatus = "waiting";
-        serverResetReady = false;
-        renderBoard(emptyBoard());
-        updateGameStatus();
-    } else if (socket && socket.readyState === WebSocket.OPEN) {
-        reconnectPending = true;
-        socket.close();
+    renderColumnButtons();
+}
+
+function colorText(color) {
+    if (color === "red") return "красный";
+    if (color === "yellow") return "жёлтый";
+    return "—";
+}
+
+function handleRoomState(message) {
+    const payload = message.substring("ROOM_STATE ".length);
+
+    const boardMatch = payload.match(/:board\s+(\[\[.*?\]\])/);
+    if (boardMatch) {
+        const rows = [
+            ...boardMatch[1].matchAll(
+                /\[(?:nil|:red|:yellow)(?:\s+(?:nil|:red|:yellow))*\]/g
+            )
+        ];
+
+        const board = rows.map(row =>
+            row[0].slice(1, -1).trim().split(/\s+/).map(cell => {
+                if (cell === ":red") return "red";
+                if (cell === ":yellow") return "yellow";
+                return null;
+            })
+        );
+
+        if (board.length === 6) {
+            renderBoard(board);
+        }
+    }
+
+    const playerMatch =
+        payload.match(/:current-player\s+:(red|yellow)/);
+    if (playerMatch) {
+        currentPlayer = playerMatch[1];
+    }
+
+    const statusMatch =
+        payload.match(/:status\s+:(waiting|playing|won|draw)/);
+    if (statusMatch) {
+        gameStatus = statusMatch[1];
+    }
+
+    const winnerMatch =
+        payload.match(/:winner\s+:(red|yellow)/);
+    currentWinner = winnerMatch ? winnerMatch[1] : null;
+
+    const playersMatch = payload.match(/:player-count\s+(\d+)/);
+    if (playersMatch) {
+        playerCount = Number(playersMatch[1]);
+    }
+
+    const spectatorsMatch = payload.match(/:spectator-count\s+(\d+)/);
+    if (spectatorsMatch) {
+        spectatorCount = Number(spectatorsMatch[1]);
+    }
+
+    document.getElementById("roomMembers").textContent =
+        `Игроков: ${playerCount}/2 · Зрителей: ${spectatorCount}`;
+
+    updateGameStatus();
+}
+
+function updateGameStatus() {
+    const statusElement = document.getElementById("gameStatus");
+
+    if (gameStatus === "waiting") {
+        statusElement.textContent = "Ожидание второго игрока";
+    } else if (gameStatus === "playing") {
+        if (myRole === "player" && currentPlayer === myColor) {
+            statusElement.textContent = "Ваш ход!";
+        } else {
+            statusElement.textContent =
+                `Ход игрока: ${colorText(currentPlayer)}`;
+        }
+    } else if (gameStatus === "won") {
+        statusElement.textContent =
+            currentWinner
+                ? `Победил ${colorText(currentWinner)}`
+                : "Игра завершена";
+    } else if (gameStatus === "draw") {
+        statusElement.textContent = "Ничья!";
+    }
+
+    renderColumnButtons();
+}
+
+function renderBoard(board) {
+    boardElement.innerHTML = "";
+
+    board.forEach(row => {
+        row.forEach(cell => {
+            const element = document.createElement("div");
+            element.className = "cell";
+
+            if (cell === "red") {
+                element.classList.add("red");
+            } else if (cell === "yellow") {
+                element.classList.add("yellow");
+            }
+
+            boardElement.appendChild(element);
+        });
+    });
+}
+
+function renderColumnButtons() {
+    columnButtons.innerHTML = "";
+
+    for (let column = 1; column <= 7; column++) {
+        const button = document.createElement("button");
+        button.textContent = "↓";
+        button.setAttribute("aria-label", `Ход в столбец ${column}`);
+
+        const myTurn =
+            myRole === "player" &&
+            gameStatus === "playing" &&
+            currentPlayer === myColor;
+
+        button.disabled =
+            !socket ||
+            socket.readyState !== WebSocket.OPEN ||
+            !myTurn;
+
+        button.addEventListener("click", () => {
+            sendCommand(`MOVE ${column}`);
+        });
+
+        columnButtons.appendChild(button);
+    }
+}
+
+function handleChatMessage(message) {
+    const match = message.match(/^CHAT (\S+) (\S+)$/);
+    if (!match) return;
+
+    const name = decodeToken(match[1]);
+    const text = decodeToken(match[2]);
+
+    const item = document.createElement("li");
+    item.textContent = `${name}: ${text}`;
+
+    const list = document.getElementById("chatMessages");
+    list.appendChild(item);
+    list.scrollTop = list.scrollHeight;
+}
+
+function sendChat() {
+    const input = document.getElementById("chatInput");
+    const text = input.value.trim();
+
+    if (!text) return;
+    if (!currentRoomId) {
+        showMessage("Сначала войдите в комнату");
+        return;
+    }
+
+    if (sendCommand(`CHAT ${encodeToken(text)}`)) {
+        input.value = "";
     }
 }
 
 document.getElementById("connectButton")
     .addEventListener("click", connect);
+
 document.getElementById("disconnectButton")
     .addEventListener("click", disconnect);
-newGameButton.addEventListener("click", startNewGame);
 
-renderBoard(emptyBoard());
+document.getElementById("createRoomButton")
+    .addEventListener("click", createRoom);
+
+document.getElementById("leaveRoomButton")
+    .addEventListener("click", leaveRoom);
+
+document.getElementById("sendChatButton")
+    .addEventListener("click", sendChat);
+
+document.getElementById("chatInput")
+    .addEventListener("keydown", event => {
+        if (event.key === "Enter") sendChat();
+    });
+
+renderBoard(
+    Array.from({ length: 6 }, () => Array(7).fill(null))
+);

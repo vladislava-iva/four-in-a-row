@@ -5,8 +5,6 @@
     winner/1, player_count/1, bot_name/1
 ]).
 
-/* База фактов: состояние партии, известное боту.
-   Обновляется только по сообщениям сервера. */
 
 :- dynamic board/1, my_color/1, game_status/1, current_player/1,
            winner/1, player_count/1, bot_name/1, error_count/1.
@@ -32,7 +30,6 @@ is_my_turn :-
     current_player(Me),
     game_status(playing).
 
-% ---------- Применение состояния из STATE ----------
 apply_state(map(Pairs)) :-
     forall(member(K-V, Pairs), apply_field(K, V)).
 
@@ -69,7 +66,6 @@ row_to_list(vec(Cells), Row) :-
 cell_value(nil, empty).
 cell_value(kw(C), C).
 
-% ---------- Журнал и вывод ----------
 bot_log(Fmt, Args) :-
     format("[BOT] "),
     format(Fmt, Args),
@@ -91,7 +87,6 @@ symbol(empty,  '.').
 symbol(red,    'R').
 symbol(yellow, 'Y').
 
-% ---------- Счётчик ошибок сессии ----------
 register_error(N) :-
     (   retract(error_count(C0)) -> true ; C0 = 0 ),
     N is C0 + 1,
