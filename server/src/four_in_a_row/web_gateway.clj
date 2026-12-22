@@ -9,8 +9,8 @@
 (def tcp-port 5050)
 (def ws-port 8080)
 
-(def active-bot (ref {:proc nil :owner nil}))
-(def bot-allowed? (ref false))
+;; Словарь активных процессов бота по комнатам: {room-id {:proc Process :owner channel}}
+(def active-bots (ref {}))
 
 (defn find-bot-dir []
   (first (filter #(and (.exists ^File %)
@@ -36,30 +36,39 @@
 
 (defn stop-bot!
   ([]
+   (let [procs (dosync
+                 (let [ps (map :proc (vals @active-bots))]
+                   (ref-set active-bots {})
+                   ps))]
+     (doseq [p procs]
+       (kill-proc! p))))
+  ([room-id]
    (let [proc (dosync
-                (let [p (:proc @active-bot)]
-                  (ref-set active-bot {:proc nil :owner nil})
+                (let [p (get-in @active-bots [room-id :proc])]
+                  (alter active-bots dissoc room-id)
                   p))]
      (when (kill-proc! proc)
-       (println "[GATEWAY] Prolog-бот остановлен")
-       true)))
-  ([owner-channel]
-   (let [proc (dosync
-                (if (= (:owner @active-bot) owner-channel)
-                  (let [p (:proc @active-bot)]
-                    (ref-set active-bot {:proc nil :owner nil})
-                    p)
-                  nil))]
-     (when (kill-proc! proc)
-       (println "[GATEWAY] Prolog-бот остановлен")
+       (println (str "[GATEWAY] Бот остановлен в комнате " room-id))
        true))))
 
-(defn launch-swipl [^File bot-dir bot-name]
+(defn stop-owner-bots! [owner-channel]
+  (let [procs (dosync
+                (let [owned (filter (fn [[_ v]] (= (:owner v) owner-channel))
+                                    @active-bots)]
+                  (doseq [[rid _] owned]
+                    (alter active-bots dissoc rid))
+                  (map (comp :proc second) owned)))]
+    (doseq [p procs]
+      (kill-proc! p))))
+
+(defn launch-swipl [^File bot-dir bot-name room-id]
   (loop [[exe & more] (swipl-candidates)
          last-err nil]
     (if-not exe
       (throw (or last-err (RuntimeException. "SWI-Prolog (swipl) не найден")))
-      (let [cmd [exe "main.pl" bot-name tcp-host (str tcp-port)]
+      (let [cmd (if room-id
+                  [exe "main.pl" bot-name tcp-host (str tcp-port) room-id]
+                  [exe "main.pl" bot-name tcp-host (str tcp-port)])
             pb  (ProcessBuilder. ^java.util.List cmd)]
         (.directory pb bot-dir)
         (.redirectErrorStream pb true)
@@ -72,34 +81,37 @@
             proc
             (recur more (:err res))))))))
 
-(defn spawn-bot! [closed-ref bot-name channel]
-  (future
-    (try
-      (when (stop-bot!)
-        (Thread/sleep 250))
-      (when (and @bot-allowed? (not @closed-ref))
-        (if-let [bot-dir (find-bot-dir)]
-          (let [^Process proc (launch-swipl bot-dir bot-name)
-                keep? (dosync
-                        (if (and @bot-allowed? (not @closed-ref))
-                          (do (ref-set active-bot {:proc proc :owner channel})
-                              true)
-                          false))]
-            (if-not keep?
-              (kill-proc! proc)
-              (do
-                (println (str "[GATEWAY] Prolog-бот запущен: " bot-name))
-                (with-open [r (BufferedReader.
-                                (InputStreamReader. (.getInputStream proc) "UTF-8"))]
-                  (loop []
-                    (when-let [line (.readLine r)]
-                      (println line)
-                      (recur)))))))
-          (http/send! channel "ERROR Папка bot с main.pl не найдена")))
-      (catch Exception e
-        (println "[GATEWAY] Ошибка запуска бота:" (.getMessage e))
-        (http/send! channel
-                    (str "ERROR Не удалось запустить бота: " (.getMessage e)))))))
+(defn run-bot-process! [closed-ref room-id bot-name channel]
+  (try
+    (when (stop-bot! room-id)
+      (Thread/sleep 150))
+    (when-not @closed-ref
+      (if-let [bot-dir (find-bot-dir)]
+        (let [^Process proc (launch-swipl bot-dir bot-name room-id)
+              keep? (dosync
+                      (if (not @closed-ref)
+                        (do (alter active-bots assoc room-id {:proc proc :owner channel})
+                            true)
+                        false))]
+          (if-not keep?
+            (kill-proc! proc)
+            (try
+              (println (str "[GATEWAY] Prolog-бот " bot-name " запущен в комнате " room-id))
+              (with-open [r (BufferedReader.
+                              (InputStreamReader. (.getInputStream proc) "UTF-8"))]
+                (loop []
+                  (when-let [line (.readLine r)]
+                    (println (str "[" (subs (str room-id) 0 (min 6 (count (str room-id)))) "] " line))
+                    (recur))))
+              (finally
+                (dosync
+                  (when (= proc (get-in @active-bots [room-id :proc]))
+                    (alter active-bots dissoc room-id)))))))
+        (http/send! channel "ERROR Папка bot с main.pl не найдена")))
+    (catch Exception e
+      (println "[GATEWAY] Ошибка запуска бота:" (.getMessage e))
+      (http/send! channel
+                  (str "ERROR Не удалось запустить бота: " (.getMessage e))))))
 
 (defn websocket-handler [request]
   (http/with-channel request channel
@@ -114,25 +126,40 @@
           (http/on-close channel
             (fn [_]
               (dosync (ref-set closed? true))
-              (stop-bot! channel)
+              (stop-owner-bots! channel)
               (try (.close socket) (catch Exception _ nil))))
           (http/on-receive channel
             (fn [message]
-              (cond
-                (str/starts-with? message "STOP_BOT")
-                (do
-                  (dosync (ref-set bot-allowed? false))
-                  (when (stop-bot!)
-                    (Thread/sleep 250)))
+              (let [trimmed (str/trim message)
+                    parts   (str/split trimmed #"\s+")]
+                (cond
+                  (= "SPAWN_BOT" (first parts))
+                  (let [room-id  (second parts)
+                        bot-name (nth parts 2 "PrologBot")]
+                    (when room-id
+                      (future (run-bot-process! closed? room-id bot-name channel))))
 
-                (str/starts-with? message "SPAWN_BOT")
-                (let [parts    (str/split (str/trim message) #"\s+" 2)
-                      bot-name (or (second parts) "PrologBot")]
-                  (dosync (ref-set bot-allowed? true))
-                  (spawn-bot! closed? bot-name channel))
+                  (= "STOP_BOT" (first parts))
+                  (when-let [room-id (second parts)]
+                    (stop-bot! room-id))
 
-                :else
-                (.println writer message))))
+                  (= "RESTART_BOT_GAME" (first parts))
+                  (let [room-id  (second parts)
+                        bot-name (nth parts 2 "PrologBot")]
+                    (when room-id
+                      (future
+                        (when (stop-bot! room-id)
+                          (Thread/sleep 150))
+                        (locking writer
+                          (.println writer "NEW_GAME")
+                          (.flush writer))
+                        (Thread/sleep 120)
+                        (run-bot-process! closed? room-id bot-name channel))))
+
+                  :else
+                  (locking writer
+                    (.println writer message)
+                    (.flush writer))))))
           (future
             (try
               (loop []

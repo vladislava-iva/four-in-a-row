@@ -7,6 +7,10 @@ let currentWinner = null;
 let gameStatus = "waiting";
 let playerCount = 0;
 let spectatorCount = 0;
+let roomHasBot = false;
+let roomHadBot = false;
+let autoInviteBotOnJoin = false;
+let inviteBotPending = false;
 
 let rooms = [];
 let readingRoomList = false;
@@ -14,6 +18,8 @@ let readingRoomList = false;
 const boardElement = document.getElementById("board");
 const columnButtons = document.getElementById("columnButtons");
 const messageElement = document.getElementById("message");
+const inviteBotButton = document.getElementById("inviteBotButton");
+const newGameButton = document.getElementById("newGameButton");
 
 function showMessage(text) {
     messageElement.textContent = text || "";
@@ -32,13 +38,16 @@ function getPlayerName() {
     return document.getElementById("playerName").value.trim();
 }
 
+function getBotName() {
+    return getPlayerName() === "PrologBot" ? "PrologBot2" : "PrologBot";
+}
+
 function encodeToken(text) {
     return encodeURIComponent(text);
 }
 
 function decodeToken(text) {
     try {
-        // Clojure URLEncoder представляет пробел как '+'
         return decodeURIComponent(text.replace(/\+/g, " "));
     } catch (_) {
         return text;
@@ -68,6 +77,8 @@ function connect() {
         document.getElementById("playerName").disabled = true;
         document.getElementById("lobby").hidden = false;
         document.getElementById("createRoomButton").disabled = false;
+        document.getElementById("createBotRoomButton").disabled = false;
+        showMessage("");
 
         sendCommand("LIST_ROOMS");
     };
@@ -87,6 +98,7 @@ function connect() {
         document.getElementById("disconnectButton").disabled = true;
         document.getElementById("playerName").disabled = false;
         document.getElementById("createRoomButton").disabled = true;
+        document.getElementById("createBotRoomButton").disabled = true;
         document.getElementById("lobby").hidden = true;
         document.getElementById("roomPanel").hidden = true;
 
@@ -96,6 +108,10 @@ function connect() {
         currentRoomId = null;
         currentPlayer = null;
         gameStatus = "waiting";
+        roomHasBot = false;
+        roomHadBot = false;
+        autoInviteBotOnJoin = false;
+        inviteBotPending = false;
 
         updateGameStatus();
     };
@@ -107,27 +123,58 @@ function disconnect() {
     }
 }
 
-function createRoom() {
+function createRoom(withBot) {
     const playerName = getPlayerName();
     const input = document.getElementById("roomName");
-    const roomName = input.value.trim() || `Игра ${playerName}`;
+    const defaultTitle = withBot
+        ? `Игра ${playerName} с ботом`
+        : `Игра ${playerName}`;
+    const roomName = input.value.trim() || defaultTitle;
 
+    autoInviteBotOnJoin = Boolean(withBot);
     sendCommand(
         `CREATE_ROOM ${encodeToken(roomName)} ${encodeToken(playerName)}`
     );
 }
 
+function inviteBot() {
+    if (!currentRoomId || myRole !== "player") return;
+    inviteBotPending = true;
+    updateRoomActionButtons();
+    showMessage("Запуск Prolog-бота...");
+    sendCommand(`SPAWN_BOT ${currentRoomId} ${getBotName()}`);
+}
+
+function startNewGame() {
+    if (!currentRoomId || myRole !== "player") return;
+    showMessage("");
+    if (roomHadBot) {
+        inviteBotPending = true;
+        updateRoomActionButtons();
+        sendCommand(`RESTART_BOT_GAME ${currentRoomId} ${getBotName()}`);
+    } else {
+        sendCommand("NEW_GAME");
+    }
+}
+
 function joinRoom(roomId) {
+    autoInviteBotOnJoin = false;
     const name = getPlayerName();
     sendCommand(`JOIN_ROOM ${roomId} ${encodeToken(name)}`);
 }
 
 function watchRoom(roomId) {
+    autoInviteBotOnJoin = false;
     const name = getPlayerName();
     sendCommand(`WATCH_ROOM ${roomId} ${encodeToken(name)}`);
 }
 
 function leaveRoom() {
+    if (currentRoomId && myRole === "player" && (roomHasBot || inviteBotPending)) {
+        sendCommand(`STOP_BOT ${currentRoomId}`);
+    }
+    inviteBotPending = false;
+    autoInviteBotOnJoin = false;
     sendCommand("LEAVE_ROOM");
 }
 
@@ -148,7 +195,7 @@ function renderRooms() {
         details.className = "room-details";
 
         const title = document.createElement("strong");
-        title.textContent = room.name;
+        title.textContent = room.hasBot ? `${room.name} (с ботом)` : room.name;
 
         const info = document.createElement("p");
         info.textContent =
@@ -209,7 +256,7 @@ function handleServerMessage(message) {
 
     if (readingRoomList && message.startsWith("ROOM ")) {
         const match =
-            message.match(/^ROOM (\S+) (\S+) (\w+) (\d+) (\d+)$/);
+            message.match(/^ROOM (\S+) (\S+) (\w+) (\d+) (\d+)(?: (true|false))?$/);
 
         if (match) {
             rooms.push({
@@ -217,7 +264,8 @@ function handleServerMessage(message) {
                 name: decodeToken(match[2]),
                 status: match[3],
                 playerCount: Number(match[4]),
-                spectatorCount: Number(match[5])
+                spectatorCount: Number(match[5]),
+                hasBot: match[6] === "true"
             });
         }
         return;
@@ -245,6 +293,9 @@ function handleServerMessage(message) {
         currentPlayer = null;
         currentWinner = null;
         gameStatus = "waiting";
+        roomHasBot = false;
+        roomHadBot = false;
+        inviteBotPending = false;
 
         document.getElementById("roomPanel").hidden = true;
         document.getElementById("lobby").hidden = false;
@@ -255,6 +306,9 @@ function handleServerMessage(message) {
     }
 
     if (message.startsWith("ERROR ")) {
+        inviteBotPending = false;
+        autoInviteBotOnJoin = false;
+        updateRoomActionButtons();
         showMessage(message.substring(6));
         return;
     }
@@ -276,6 +330,7 @@ function handleRoomJoined(message) {
     currentRoomId = match[1];
     myRole = match[2];
     myColor = match[3] === "-" ? null : match[3].toLowerCase();
+    inviteBotPending = false;
 
     const room = rooms.find(item => item.id === currentRoomId);
     document.getElementById("roomTitle").textContent =
@@ -291,7 +346,13 @@ function handleRoomJoined(message) {
     document.getElementById("chatMessages").innerHTML = "";
 
     showMessage("");
+    updateRoomActionButtons();
     renderColumnButtons();
+
+    if (autoInviteBotOnJoin && myRole === "player") {
+        autoInviteBotOnJoin = false;
+        inviteBot();
+    }
 }
 
 function colorText(color) {
@@ -300,8 +361,33 @@ function colorText(color) {
     return "—";
 }
 
+function updateRoomActionButtons() {
+    const canInviteBot =
+        myRole === "player" &&
+        gameStatus === "waiting" &&
+        playerCount < 2;
+
+    inviteBotButton.hidden = !canInviteBot;
+    inviteBotButton.disabled = inviteBotPending;
+    inviteBotButton.textContent = inviteBotPending
+        ? "Подключение бота..."
+        : "Пригласить бота";
+
+    const canRestart =
+        myRole === "player" &&
+        (gameStatus === "won" || gameStatus === "draw");
+
+    newGameButton.hidden = !canRestart;
+    newGameButton.disabled = inviteBotPending;
+}
+
 function handleRoomState(message) {
     const payload = message.substring("ROOM_STATE ".length);
+
+    const nameMatch = payload.match(/:name\s+"([^"]*)"/);
+    if (nameMatch) {
+        document.getElementById("roomTitle").textContent = nameMatch[1];
+    }
 
     const boardMatch = payload.match(/:board\s+(\[\[.*?\]\])/);
     if (boardMatch) {
@@ -350,9 +436,19 @@ function handleRoomState(message) {
         spectatorCount = Number(spectatorsMatch[1]);
     }
 
-    document.getElementById("roomMembers").textContent =
-        `Игроков: ${playerCount}/2 · Зрителей: ${spectatorCount}`;
+    roomHasBot = /:has-bot\s+true/.test(payload);
+    roomHadBot = /:had-bot\s+true/.test(payload);
 
+    if (gameStatus === "playing") {
+        inviteBotPending = false;
+        showMessage("");
+    }
+
+    const botNote = roomHasBot ? " (с ботом)" : "";
+    document.getElementById("roomMembers").textContent =
+        `Игроков: ${playerCount}/2${botNote} · Зрителей: ${spectatorCount}`;
+
+    updateRoomActionButtons();
     updateGameStatus();
 }
 
@@ -360,7 +456,9 @@ function updateGameStatus() {
     const statusElement = document.getElementById("gameStatus");
 
     if (gameStatus === "waiting") {
-        statusElement.textContent = "Ожидание второго игрока";
+        statusElement.textContent = inviteBotPending
+            ? "Подключение Prolog-бота..."
+            : "Ожидание второго игрока";
     } else if (gameStatus === "playing") {
         if (myRole === "player" && currentPlayer === myColor) {
             statusElement.textContent = "Ваш ход!";
@@ -369,10 +467,15 @@ function updateGameStatus() {
                 `Ход игрока: ${colorText(currentPlayer)}`;
         }
     } else if (gameStatus === "won") {
-        statusElement.textContent =
-            currentWinner
+        if (myRole === "player" && currentWinner) {
+            statusElement.textContent = currentWinner === myColor
+                ? `Вы победили! (${colorText(currentWinner)})`
+                : `Победил соперник (${colorText(currentWinner)})`;
+        } else {
+            statusElement.textContent = currentWinner
                 ? `Победил ${colorText(currentWinner)}`
                 : "Игра завершена";
+        }
     } else if (gameStatus === "draw") {
         statusElement.textContent = "Ничья!";
     }
@@ -462,7 +565,13 @@ document.getElementById("disconnectButton")
     .addEventListener("click", disconnect);
 
 document.getElementById("createRoomButton")
-    .addEventListener("click", createRoom);
+    .addEventListener("click", () => createRoom(false));
+
+document.getElementById("createBotRoomButton")
+    .addEventListener("click", () => createRoom(true));
+
+inviteBotButton.addEventListener("click", inviteBot);
+newGameButton.addEventListener("click", startNewGame);
 
 document.getElementById("leaveRoomButton")
     .addEventListener("click", leaveRoom);

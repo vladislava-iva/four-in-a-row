@@ -5,25 +5,33 @@
 :- use_module(parser).
 :- use_module(knowledge).
 :- use_module(strategy).
+
 :- catch(set_stream(user_output, encoding(utf8)), _, true).
 :- initialization(main, main).
 
-% Запуск: swipl main.pl PrologBot 127.0.0.1 5050
+% Запуск:
+%   swipl main.pl PrologBot 127.0.0.1 5050
+%   swipl main.pl PrologBot 127.0.0.1 5050 <RoomId>
 main(Argv) :-
-    parse_args(Argv, Name, Host, Port),
-    run_bot(Name, Host, Port).
+    parse_args(Argv, Name, Host, Port, RoomId),
+    run_bot(Name, Host, Port, RoomId).
 
-parse_args([Name, Host, PortAtom | _], Name, Host, Port) :- !,
+parse_args([Name, Host, PortAtom, RoomId | _], Name, Host, Port, RoomId) :- !,
     atom_number(PortAtom, Port).
-parse_args([Name], Name, '127.0.0.1', 5050) :- !.
-parse_args([], 'PrologBot', '127.0.0.1', 5050).
+parse_args([Name, Host, PortAtom], Name, Host, Port, none) :- !,
+    atom_number(PortAtom, Port).
+parse_args([Name], Name, '127.0.0.1', 5050, none) :- !.
+parse_args([], 'PrologBot', '127.0.0.1', 5050, none).
 
-run_bot(Name, Host, Port) :-
+run_bot(Name, Host, Port, RoomId) :-
     reset_knowledge,
     set_fact(bot_name(Name)),
     (   catch(connect_to_server(Host, Port, Conn), E,
               ( bot_log('Не удалось подключиться: ~w', [E]), fail ))
-    ->  format(string(Join), "JOIN ~w", [Name]),
+    ->  (   RoomId == none
+        ->  format(string(Join), "JOIN ~w", [Name])
+        ;   format(string(Join), "JOIN_BOT ~w ~w", [RoomId, Name])
+        ),
         send_command(Conn, Join),
         session(Conn, Result),
         bot_log('Работа бота завершена: ~w', [Result]),
@@ -85,11 +93,14 @@ handle_message(draw, Conn, continue) :- !,
 
 handle_message(error(T), Conn, Action) :- !,
     bot_log('Ошибка сервера: ~w', [T]),
-    register_error(N),
-    (   N >= 10
-    ->  Action = stop(too_many_errors)
-    ;   send_command(Conn, "STATE"),       % перечитываем состояние
-        Action = continue
+    (   \+ my_color(_)
+    ->  Action = stop(join_failed)
+    ;   register_error(N),
+        (   N >= 10
+        ->  Action = stop(too_many_errors)
+        ;   send_command(Conn, "STATE"),
+            Action = continue
+        )
     ).
 
 handle_message(bye, _, stop(bye)) :- !.
@@ -102,7 +113,7 @@ maybe_play(Conn) :-
     (   is_my_turn
     ->  human_pause,
         (   choose_column(Col)
-        ->  Cmd is Col + 1,                 % сервер ждёт 1..7
+        ->  Cmd is Col + 1,
             format(string(Text), "MOVE ~w", [Cmd]),
             send_command(Conn, Text)
         ;   bot_log('Нет допустимых ходов', [])
@@ -111,11 +122,10 @@ maybe_play(Conn) :-
     ).
 
 leave(Conn) :-
-    human_pause,
+    sleep(0.3),
     send_command(Conn, "QUIT").
 
 % Эмуляция живого игрока: случайная задержка «на раздумья»
 human_pause :-
     Delay is 1.0 + random_float * 1.5,
     sleep(Delay).
-

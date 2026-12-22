@@ -55,7 +55,8 @@
                   (encode-token (:name room)) " "
                   (name (:status room)) " "
                   (:player-count room) " "
-                  (:spectator-count room)))
+                  (:spectator-count room) " "
+                  (boolean (:has-bot room))))
            (state/list-rooms))
       ["ROOMS_END"])))
 
@@ -105,6 +106,12 @@
       (doseq [client-id (state/room-member-ids room-id)
               :when (legacy-client? client-id)]
         (send-line! client-id line)))))
+
+(defn- remove-room-bots! [room-id]
+  (doseq [member-id (state/room-member-ids room-id)
+          :when (legacy-client? member-id)]
+    (send-line! member-id "PLAYER_LEFT")
+    (state/leave-room! member-id)))
 
 (defn- chat-line [message]
   (str "CHAT "
@@ -172,7 +179,7 @@
               player-name (decode-token (nth parts 2))]
           (if (and room-name player-name)
             (enter-room! client-id
-                         (state/create-room! client-id room-name player-name)
+                         (state/create-room! client-id room-name player-name false)
                          :player)
             (do
               (send-error! client-id "Invalid room or player name")
@@ -186,7 +193,7 @@
         (let [player-name (decode-token (nth parts 2))]
           (if player-name
             (enter-room! client-id
-                         (state/join-player! (nth parts 1) client-id player-name)
+                         (state/join-player! (nth parts 1) client-id player-name false)
                          :player)
             (do
               (send-error! client-id "Invalid player name")
@@ -209,6 +216,16 @@
           (send-error! client-id "Usage: WATCH_ROOM <room-id> <name>")
           true))
 
+      (= command "JOIN_BOT")
+      (if (>= (count parts) 3)
+        (let [room-id (nth parts 1)
+              bot-name (or (decode-token (nth parts 2)) (nth parts 2))]
+          (enter-legacy-room! client-id
+                              (state/join-player! room-id client-id bot-name true)))
+        (do
+          (send-error! client-id "Usage: JOIN_BOT <room-id> <bot-name>")
+          true))
+
       (= command "JOIN")
       (let [player-name (str/trim (str/join " " (rest parts)))]
         (if (str/blank? player-name)
@@ -216,7 +233,7 @@
             (send-error! client-id "Enter your name")
             true)
           (enter-legacy-room! client-id
-                              (state/join-or-create-room! client-id player-name))))
+                              (state/join-or-create-room! client-id player-name true))))
 
       (= command "MOVE")
       (let [result (state/make-player-move!
@@ -236,15 +253,19 @@
             true)))
 
       (= command "NEW_GAME")
-      (let [result (state/reset-room! client-id)]
-        (if (:success result)
-          (do
-            (broadcast-room-state! (:room-id result))
-            (broadcast-lobby!)
-            true)
-          (do
-            (send-error! client-id (:error result))
-            true)))
+      (do
+        (when-let [membership (state/client-membership client-id)]
+          (when (contains? #{:won :draw} (:status (state/room-state (:room-id membership))))
+            (remove-room-bots! (:room-id membership))))
+        (let [result (state/reset-room! client-id)]
+          (if (:success result)
+            (do
+              (broadcast-room-state! (:room-id result))
+              (broadcast-lobby!)
+              true)
+            (do
+              (send-error! client-id (:error result))
+              true))))
 
       (= command "CHAT")
       (let [encoded-text (str/join " " (rest parts))
@@ -269,9 +290,15 @@
           true))
 
       (= command "LEAVE_ROOM")
-      (let [result (state/leave-room! client-id)]
+      (let [old-membership (state/client-membership client-id)
+            was-player? (= :player (:role old-membership))
+            result (state/leave-room! client-id)]
         (send-line! client-id "LEFT_ROOM")
         (when-let [room-id (:room-id result)]
+          (when was-player?
+            (doseq [member-id (state/room-member-ids room-id)
+                    :when (legacy-client? member-id)]
+              (send-line! member-id "PLAYER_LEFT")))
           (broadcast-room-state! room-id))
         (broadcast-lobby!)
         true)
